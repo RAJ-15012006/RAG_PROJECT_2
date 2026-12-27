@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from ..models.chat import ChatRequest
-from ..rag_pipeline import format_sources
+from ..rag_pipeline import format_docs, format_sources, is_dont_know, MAX_L2_DISTANCE
 import json
 import asyncio
 import re
@@ -18,16 +18,26 @@ async def stream_response(question: str):
             raise RuntimeError("RAG not initialized")
 
         chain = rag_data["chain"]
-        retriever = rag_data["retriever"]
+        vector_store = rag_data["vector_store"]
 
-        docs = await asyncio.to_thread(retriever.invoke, question)
-        sources = format_sources(docs)
+        results = await asyncio.to_thread(vector_store.similarity_search_with_score, question, 5)
+        docs = [doc for doc, score in results if score <= MAX_L2_DISTANCE]
 
-        full = ""
-        async for chunk in chain.astream(question):
-            full += chunk
+        if not docs:
+            answer = "I don't know."
+            sources = []
+        else:
+            context = format_docs(docs)
+            full = ""
+            async for chunk in chain.astream({"context": context, "input": question}):
+                full += chunk
 
-        answer = clean_response(full)
+            answer = clean_response(full)
+            if is_dont_know(answer):
+                answer = "I don't know."
+                sources = []
+            else:
+                sources = format_sources(docs)
 
         yield f"data: {json.dumps({'type': 'answer', 'content': answer})}\n\n"
         yield f"data: {json.dumps({'type': 'sources', 'content': sources})}\n\n"

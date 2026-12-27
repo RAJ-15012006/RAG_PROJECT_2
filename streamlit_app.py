@@ -4,10 +4,9 @@ import re
 from langchain_community.document_loaders import PyMuPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
-from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 
 st.set_page_config(
@@ -409,33 +408,67 @@ html, body, .stApp {
 """, unsafe_allow_html=True)
 
 # ── RAG Pipeline ────────────────────────────────────────────
+STRICT_SYSTEM_PROMPT = (
+    "You are a strict question-answering assistant for the single PDF document "
+    "'Attention Is All You Need'.\n"
+    "RULES:\n"
+    "1. Answer ONLY using facts explicitly stated in the Context below.\n"
+    "2. Do NOT use any outside knowledge, prior training knowledge, or information from any other PDF or document.\n"
+    "3. Do NOT guess, speculate, infer, or fill in missing details.\n"
+    "4. If the answer is not directly supported by the Context below, or if the question is unrelated to the Context, "
+    "respond with the EXACT text: I don't know.\n"
+    "5. Be concise and specific when the answer IS in the Context.\n\n"
+    "Context:\n{context}"
+)
+
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+MAX_L2_DISTANCE = 1.6  # Conservative filter to drop completely unrelated queries
+
+
+def is_dont_know(text: str) -> bool:
+    normalized = text.strip().lower().rstrip(".!")
+    return normalized in {"i don't know", "i do not know"}
+
+
+def clean_response(text: str) -> str:
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def get_secret(key: str):
+    try:
+        value = st.secrets.get(key)
+        if value:
+            return value
+    except Exception:
+        pass
+    return os.getenv(key)
+
+
 @st.cache_resource(show_spinner="🔧 Initializing RAG pipeline...")
 def load_rag():
     pdf_path = os.path.join(os.path.dirname(__file__), "backend", "data", "AttentionAllYouNeed.pdf")
+    if not os.path.exists(pdf_path):
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
     loader = PyMuPDFLoader(pdf_path)
     docs = loader.load()
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
     chunks = splitter.split_documents(docs)
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
     vectorstore = Chroma.from_documents(chunks, embedding=embeddings)
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
-    groq_api_key = st.secrets.get("GROQ_API_KEY") or os.getenv("GROQ_API_KEY")
-    llm = ChatGroq(model="llama-3.3-70b-versatile", api_key=groq_api_key)
+    groq_api_key = get_secret("GROQ_API_KEY")
+    if not groq_api_key:
+        raise ValueError("GROQ_API_KEY is not set. Add it in Streamlit secrets or environment variables.")
+    groq_model = get_secret("GROQ_MODEL") or DEFAULT_GROQ_MODEL
+    llm = ChatGroq(model=groq_model, api_key=groq_api_key, temperature=0)
     prompt = ChatPromptTemplate.from_messages([
-        ("system", (
-            "You are an expert AI research assistant specializing in the 'Attention Is All You Need' paper. "
-            "Answer ONLY based on the context below. Be concise and specific. "
-            "If the answer is not in the context, say 'I don't have that information.'\n\nContext:\n{context}"
-        )),
+        ("system", STRICT_SYSTEM_PROMPT),
         ("human", "{input}"),
     ])
-    chain = (
-        {"context": retriever | (lambda d: "\n\n".join(x.page_content for x in d)), "input": RunnablePassthrough()}
-        | prompt | llm | StrOutputParser()
-    )
-    return chain, retriever
+    chain = prompt | llm | StrOutputParser()
+    return chain, vectorstore
 
-chain, retriever = load_rag()
+
+chain, vectorstore = load_rag()
 
 # ── Session State ───────────────────────────────────────────
 if "messages" not in st.session_state:
@@ -474,11 +507,24 @@ if question := st.chat_input("Ask about the Transformer paper..."):
     </div>""", unsafe_allow_html=True)
 
     try:
-        docs = retriever.invoke(question)
-        sources = sorted(set(doc.metadata.get("page", 0) + 1 for doc in docs))
-        answer = chain.invoke(question)
+        results = vectorstore.similarity_search_with_score(question, k=5)
+        docs = [doc for doc, score in results if score <= MAX_L2_DISTANCE]
 
-        answer_html = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', answer)
+        if not docs:
+            answer = "I don't know."
+            sources = []
+        else:
+            context = "\n\n".join(doc.page_content for doc in docs)
+            raw_answer = chain.invoke({"context": context, "input": question})
+            answer = clean_response(raw_answer)
+            if is_dont_know(answer):
+                answer = "I don't know."
+                sources = []
+            else:
+                sources = sorted(set(doc.metadata.get("page", 0) + 1 for doc in docs))
+
+        escaped = answer.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        answer_html = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', escaped)
         answer_html = re.sub(r'\*(.+?)\*', r'<em>\1</em>', answer_html)
         answer_html = answer_html.replace("\n", "<br>")
 
@@ -489,6 +535,6 @@ if question := st.chat_input("Ask about the Transformer paper..."):
         st.session_state.messages.append({"role": "assistant", "content": answer_html, "sources": sources})
 
     except Exception as e:
-        err = f"❌ Error: {str(e)}"
+        err = f"❌ Error: {str(e)}".replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         st.markdown(f'<div class="msg-wrap assistant"><div class="bubble-assistant">{err}</div></div>', unsafe_allow_html=True)
         st.session_state.messages.append({"role": "assistant", "content": err, "sources": []})
