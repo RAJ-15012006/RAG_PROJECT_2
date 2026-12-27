@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from ..models.chat import ChatRequest
-from ..rag_pipeline import format_docs, format_sources, is_dont_know, MAX_L2_DISTANCE
+from ..rag_pipeline import format_docs, format_sources, is_dont_know, parse_requested_pages, MAX_L2_DISTANCE
 import json
 import asyncio
 import re
@@ -19,9 +19,14 @@ async def stream_response(question: str):
 
         chain = rag_data["chain"]
         vector_store = rag_data["vector_store"]
+        pages_by_num = rag_data["pages_by_num"]
 
-        results = await asyncio.to_thread(vector_store.similarity_search_with_score, question, 5)
-        docs = [doc for doc, score in results if score <= MAX_L2_DISTANCE]
+        requested_pages = parse_requested_pages(question)
+        if requested_pages:
+            docs = [pages_by_num[p] for p in requested_pages if p in pages_by_num]
+        else:
+            results = await asyncio.to_thread(vector_store.similarity_search_with_score, question, 5)
+            docs = [doc for doc, score in results if score <= MAX_L2_DISTANCE]
 
         if not docs:
             answer = "I don't know."

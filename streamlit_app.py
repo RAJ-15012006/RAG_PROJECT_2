@@ -415,14 +415,17 @@ STRICT_SYSTEM_PROMPT = (
     "1. Answer ONLY using facts explicitly stated in the Context below.\n"
     "2. Do NOT use any outside knowledge, prior training knowledge, or information from any other PDF or document.\n"
     "3. Do NOT guess, speculate, infer, or fill in missing details.\n"
-    "4. If the answer is not directly supported by the Context below, or if the question is unrelated to the Context, "
+    "4. If the user asks what is on specific page(s) or asks for an overview/summary of requested page(s), "
+    "give a clear, concise page-by-page overview using ONLY the provided Context for those page(s).\n"
+    "5. If the answer is not directly supported by the Context below, or if the question is unrelated to the Context, "
     "respond with the EXACT text: I don't know.\n"
-    "5. Be concise and specific when the answer IS in the Context.\n\n"
+    "6. Be concise and specific when the answer IS in the Context.\n\n"
     "Context:\n{context}"
 )
 
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 MAX_L2_DISTANCE = 1.6  # Conservative filter to drop completely unrelated queries
+MAX_CONTEXT_CHARS = 20000
 
 
 def is_dont_know(text: str) -> bool:
@@ -432,6 +435,46 @@ def is_dont_know(text: str) -> bool:
 
 def clean_response(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+
+def parse_requested_pages(question: str):
+    """Extract 1-indexed page numbers mentioned in a question (supports lists and ranges)."""
+    pages = set()
+    # Match phrases starting with page/pages/pg/p. followed by numbers, commas, 'and', '&', ranges (- / to / through)
+    pattern = re.compile(
+        r'\b(?:pages?|pgs?\.?|p\.?)\s*#?\s*((?:\d+\s*(?:[-–—]|to|through)\s*\d+|\d+)(?:\s*(?:,|&|and)\s*(?:(?:pages?|pgs?\.?|p\.?)\s*#?\s*)?(?:\d+\s*(?:[-–—]|to|through)\s*\d+|\d+))*)',
+        re.IGNORECASE,
+    )
+    for match in pattern.finditer(question):
+        expr = match.group(1)
+        for part in re.split(r'\s*(?:,|&|and)\s*', expr, flags=re.IGNORECASE):
+            part = re.sub(r'^(?:pages?|pgs?\.?|p\.?)\s*#?\s*', '', part.strip(), flags=re.IGNORECASE)
+            range_match = re.match(r'^(\d+)\s*(?:[-–—]|to|through)\s*(\d+)$', part, flags=re.IGNORECASE)
+            if range_match:
+                start, end = int(range_match.group(1)), int(range_match.group(2))
+                if start <= end:
+                    pages.update(range(start, end + 1))
+                else:
+                    pages.update(range(end, start + 1))
+            elif part.isdigit():
+                pages.add(int(part))
+    return sorted(pages)
+
+
+def format_docs_with_pages(docs, max_chars: int = MAX_CONTEXT_CHARS) -> str:
+    parts = []
+    total = 0
+    for doc in docs:
+        page_num = doc.metadata.get("page", 0) + 1
+        chunk = f"--- Page {page_num} ---\n{doc.page_content.strip()}"
+        if total + len(chunk) > max_chars and parts:
+            remaining = max_chars - total
+            if remaining > 200:
+                parts.append(chunk[:remaining] + "...")
+            break
+        parts.append(chunk)
+        total += len(chunk)
+    return "\n\n".join(parts)
 
 
 def get_secret(key: str):
@@ -451,6 +494,7 @@ def load_rag():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
     loader = PyMuPDFLoader(pdf_path)
     docs = loader.load()
+    pages_by_num = {doc.metadata.get("page", idx) + 1: doc for idx, doc in enumerate(docs)}
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
     chunks = splitter.split_documents(docs)
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
@@ -465,10 +509,10 @@ def load_rag():
         ("human", "{input}"),
     ])
     chain = prompt | llm | StrOutputParser()
-    return chain, vectorstore
+    return chain, vectorstore, pages_by_num
 
 
-chain, vectorstore = load_rag()
+chain, vectorstore, pages_by_num = load_rag()
 
 # ── Session State ───────────────────────────────────────────
 if "messages" not in st.session_state:
@@ -507,14 +551,18 @@ if question := st.chat_input("Ask about the Transformer paper..."):
     </div>""", unsafe_allow_html=True)
 
     try:
-        results = vectorstore.similarity_search_with_score(question, k=5)
-        docs = [doc for doc, score in results if score <= MAX_L2_DISTANCE]
+        requested_pages = parse_requested_pages(question)
+        if requested_pages:
+            docs = [pages_by_num[p] for p in requested_pages if p in pages_by_num]
+        else:
+            results = vectorstore.similarity_search_with_score(question, k=5)
+            docs = [doc for doc, score in results if score <= MAX_L2_DISTANCE]
 
         if not docs:
             answer = "I don't know."
             sources = []
         else:
-            context = "\n\n".join(doc.page_content for doc in docs)
+            context = format_docs_with_pages(docs)
             raw_answer = chain.invoke({"context": context, "input": question})
             answer = clean_response(raw_answer)
             if is_dont_know(answer):
